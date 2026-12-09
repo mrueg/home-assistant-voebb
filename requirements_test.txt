@@ -1,6 +1,6 @@
-aioresponses
 beautifulsoup4
 mypy
 pytest-cov
-pytest-homeassistant-custom-component
+# A floor keeps pip from backtracking to releases for old Python versions
+pytest-homeassistant-custom-component>=0.13.375
 ruff

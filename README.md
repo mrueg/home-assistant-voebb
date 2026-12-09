@@ -9,7 +9,7 @@ borrowed and when it is due. It talks to the website directly over HTTP, no brow
 
 ## Installation
 
-Requires Home Assistant 2025.3 or newer.
+Requires Home Assistant 2026.9 or newer.
 
 ### HACS
 

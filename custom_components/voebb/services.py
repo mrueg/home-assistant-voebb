@@ -12,7 +12,7 @@ from homeassistant.core import (
 )
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
-import voluptuous as vol
+import probatio as vol
 
 from .api import InvalidAuth, UnknownItem, VoebbError
 from .const import DOMAIN

@@ -1,11 +1,16 @@
 """Test the HTTP flow of the VOEBB client against captured pages."""
 
-from collections.abc import AsyncGenerator, Generator
+from __future__ import annotations
+
+from collections import defaultdict, deque
+from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
+from types import TracebackType
+from typing import Any, cast
 
 import aiohttp
-from aioresponses import aioresponses
+from multidict import CIMultiDict
 import pytest
 from yarl import URL
 
@@ -33,24 +38,96 @@ def page(name: str) -> str:
     return (FIXTURES / f"{name}.html").read_text(encoding="utf-8")
 
 
-def posts(mock: aioresponses, url: str) -> list[dict[str, str]]:
-    """Return the form data of all POST requests to url."""
-    return [call.kwargs["data"] for call in mock.requests[("POST", URL(url))]]
+@dataclass
+class FakeResponse:
+    """The part of aiohttp.ClientResponse the client uses."""
+
+    url: URL
+    status: int
+    body: str
+
+    async def __aenter__(self) -> FakeResponse:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        return None
+
+    def raise_for_status(self) -> None:
+        if self.status >= 400:
+            info = aiohttp.RequestInfo(self.url, "GET", CIMultiDict(), self.url)
+            raise aiohttp.ClientResponseError(
+                info, (), status=self.status, message="error"
+            )
+
+    async def text(self) -> str:
+        return self.body
+
+
+@dataclass
+class FakeSession:
+    """Serve queued responses per URL and follow redirects like aiohttp.
+
+    Each registered response is used once, in order. Requests are recorded
+    with their form data by method and URL.
+    """
+
+    responses: defaultdict[tuple[str, str], deque[tuple[int, str, dict[str, str]]]] = (
+        field(default_factory=lambda: defaultdict(deque))
+    )
+    requests: defaultdict[tuple[str, str], list[Any]] = field(
+        default_factory=lambda: defaultdict(list)
+    )
+
+    def _add(
+        self,
+        method: str,
+        url: str,
+        body: str = "",
+        status: int = 200,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        self.responses[(method, str(URL(url)))].append((status, body, headers or {}))
+
+    def get(self, url: str, **kwargs: Any) -> None:
+        self._add("GET", url, **kwargs)
+
+    def post(self, url: str, **kwargs: Any) -> None:
+        self._add("POST", url, **kwargs)
+
+    def posts(self, url: str) -> list[Any]:
+        """Return the form data of all POST requests to url."""
+        return self.requests[("POST", str(URL(url)))]
+
+    def request(self, method: str, url: str, **kwargs: Any) -> FakeResponse:
+        self.requests[(method, str(URL(url)))].append(kwargs.get("data"))
+        while True:
+            queue = self.responses[(method, str(URL(url)))]
+            if not queue:
+                raise aiohttp.ClientConnectionError(f"No response for {method} {url}")
+            status, body, headers = queue.popleft()
+            location = CIMultiDict(headers).get("Location")
+            if status not in (301, 302, 303) or location is None:
+                return FakeResponse(URL(url), status, body)
+            # Like aiohttp, a redirect is followed with a GET
+            method, url = "GET", location
 
 
 @pytest.fixture
-def mock_http() -> Generator[aioresponses]:
-    with aioresponses() as mock:
-        yield mock
+def mock_http() -> FakeSession:
+    return FakeSession()
 
 
 @pytest.fixture
-async def client() -> AsyncGenerator[VoebbClient]:
-    async with aiohttp.ClientSession() as session:
-        yield VoebbClient(session, USERNAME, PASSWORD)
+def client(mock_http: FakeSession) -> VoebbClient:
+    return VoebbClient(cast(aiohttp.ClientSession, mock_http), USERNAME, PASSWORD)
 
 
-def mock_login(mock: aioresponses, login_result: str = "logged_in") -> None:
+def mock_login(mock: FakeSession, login_result: str = "logged_in") -> None:
     """Serve the pages up to the logged in start page, like voebb.de does."""
     mock.get(START, body=page("start"))
     mock.post(APP, status=302, headers={"Location": AUTHORIZE})
@@ -62,7 +139,7 @@ def mock_login(mock: aioresponses, login_result: str = "logged_in") -> None:
         mock.post(LOGINCHECK, body=login_result)
 
 
-async def test_fetch_no_loans(mock_http: aioresponses, client: VoebbClient) -> None:
+async def test_fetch_no_loans(mock_http: FakeSession, client: VoebbClient) -> None:
     """Test an account without loans, on the real pages."""
     mock_login(mock_http)
     mock_http.post(APP, body=page("account_no_loans"))
@@ -79,19 +156,19 @@ async def test_fetch_no_loans(mock_http: aioresponses, client: VoebbClient) -> N
     assert account.pickup_code == "12 Mu"
     assert account.card_valid_until == date(2027, 12, 31)
 
-    login, account, logout = posts(mock_http, APP)
+    login, account, logout = mock_http.posts(APP)
     # The login button, then the links as their JavaScript handlers submit them
     assert login["$ScriptButton"] == "pressed"
     assert login["identity"] == "testidentity"
     assert login["scriptEnabled"] == "true"
     assert account["selected"] == "ZTEXT       *SBK"
     assert logout["selected"] == "ZTEXT       *SE"
-    assert posts(mock_http, LOGINCHECK) == [
+    assert mock_http.posts(LOGINCHECK) == [
         {"L#AUSW": USERNAME, "LPASSW": PASSWORD, "LLOGIN": "Login"}
     ]
 
 
-async def test_fetch_items(mock_http: aioresponses, client: VoebbClient) -> None:
+async def test_fetch_items(mock_http: FakeSession, client: VoebbClient) -> None:
     """Test an account with loans."""
     mock_login(mock_http)
     mock_http.post(APP, body=page("account_with_loans"))
@@ -126,12 +203,12 @@ async def test_fetch_items(mock_http: aioresponses, client: VoebbClient) -> None
     assert book.extension == "Heute verlängert\n1 Verlängerung"
     assert illustrated.author == "Erika Beispiel ; Max Muster [Illustrator/in]"
 
-    _, _, loans, logout = posts(mock_http, APP)
+    _, _, loans, logout = mock_http.posts(APP)
     assert loans["selected"] == "ZTEXT       *SZA"
     assert logout["selected"] == "ZTEXT       *SE"
 
 
-def mock_loans(mock: aioresponses, result: str) -> None:
+def mock_loans(mock: FakeSession, result: str) -> None:
     """Serve the pages up to the Ausleihen page, then result and the logout."""
     mock_login(mock)
     mock.post(APP, body=page("account_with_loans"))
@@ -140,7 +217,7 @@ def mock_loans(mock: aioresponses, result: str) -> None:
     mock.post(APP, body=page("start"))
 
 
-async def test_renew_check(mock_http: aioresponses, client: VoebbClient) -> None:
+async def test_renew_check(mock_http: FakeSession, client: VoebbClient) -> None:
     """Test asking whether an item can be renewed, on the real result page."""
     mock_loans(mock_http, page("renew_check"))
 
@@ -156,7 +233,7 @@ async def test_renew_check(mock_http: aioresponses, client: VoebbClient) -> None
         "1 Verlängerung"
     )
 
-    check = mock_http.requests[("POST", URL(APP))][3].kwargs["data"]
+    check = mock_http.posts(APP)[3]
     # The selected row and what a click on the check button submits
     assert ("$RTable_checkbox[]", "CheckCell_1") in check
     assert ("$Button$2", "pressed") in check
@@ -165,7 +242,7 @@ async def test_renew_check(mock_http: aioresponses, client: VoebbClient) -> None
     assert not any(field.startswith(("$Button$0", "$Button$1")) for field, _ in check)
 
 
-async def test_renew(mock_http: aioresponses, client: VoebbClient) -> None:
+async def test_renew(mock_http: FakeSession, client: VoebbClient) -> None:
     """Test renewing items."""
     # The page after a successful renewal wasn't captured yet, VOEBB shows the
     # Ausleihen page again with the new return dates
@@ -179,7 +256,7 @@ async def test_renew(mock_http: aioresponses, client: VoebbClient) -> None:
     # The borrowed items as VOEBB shows them after renewing
     assert items[-1].return_date == date(2026, 11, 11)
 
-    renew = mock_http.requests[("POST", URL(APP))][3].kwargs["data"]
+    renew = mock_http.posts(APP)[3]
     assert [value for field, value in renew if field == "$RTable_checkbox[]"] == [
         "CheckCell",
         "CheckCell_1",
@@ -188,7 +265,7 @@ async def test_renew(mock_http: aioresponses, client: VoebbClient) -> None:
     assert ("focus", "$$GFBO_4") in renew
 
 
-async def test_renew_all(mock_http: aioresponses, client: VoebbClient) -> None:
+async def test_renew_all(mock_http: FakeSession, client: VoebbClient) -> None:
     """Test all borrowed items are selected when no barcodes are given."""
     mock_loans(mock_http, page("renew_check"))
 
@@ -196,7 +273,7 @@ async def test_renew_all(mock_http: aioresponses, client: VoebbClient) -> None:
 
     # The violins can be renewed, the books were checked or renewed today
     assert [result.success for result in results] == [True, True, False, False, False]
-    check = mock_http.requests[("POST", URL(APP))][3].kwargs["data"]
+    check = mock_http.posts(APP)[3]
     assert [value for field, value in check if field == "$RTable_checkbox[]"] == [
         "CheckCell",
         "CheckCell_0",
@@ -206,7 +283,7 @@ async def test_renew_all(mock_http: aioresponses, client: VoebbClient) -> None:
     ]
 
 
-async def test_renew_unknown_item(mock_http: aioresponses, client: VoebbClient) -> None:
+async def test_renew_unknown_item(mock_http: FakeSession, client: VoebbClient) -> None:
     """Test nothing is submitted for items that aren't borrowed."""
     mock_login(mock_http)
     mock_http.post(APP, body=page("account_with_loans"))
@@ -216,11 +293,11 @@ async def test_renew_unknown_item(mock_http: aioresponses, client: VoebbClient) 
     with pytest.raises(UnknownItem, match="00000000099"):
         await client.async_renew(["00000000099"])
 
-    *_, logout = posts(mock_http, APP)
+    *_, logout = mock_http.posts(APP)
     assert logout["selected"] == "ZTEXT       *SE"
 
 
-async def test_renew_no_loans(mock_http: aioresponses, client: VoebbClient) -> None:
+async def test_renew_no_loans(mock_http: FakeSession, client: VoebbClient) -> None:
     mock_login(mock_http)
     mock_http.post(APP, body=page("account_no_loans"))
     mock_http.post(APP, body=page("start"))
@@ -228,7 +305,7 @@ async def test_renew_no_loans(mock_http: aioresponses, client: VoebbClient) -> N
     assert await client.async_renew() == ([], [])
 
 
-async def test_invalid_auth(mock_http: aioresponses, client: VoebbClient) -> None:
+async def test_invalid_auth(mock_http: FakeSession, client: VoebbClient) -> None:
     """Test the error message of the login page is passed on."""
     # The login page shows errors in a "fehler" box above the form
     rejected = page("login").replace(
@@ -242,14 +319,14 @@ async def test_invalid_auth(mock_http: aioresponses, client: VoebbClient) -> Non
         await client.async_fetch_account()
 
 
-async def test_website_down(mock_http: aioresponses, client: VoebbClient) -> None:
+async def test_website_down(mock_http: FakeSession, client: VoebbClient) -> None:
     mock_http.get(START, status=503)
 
     with pytest.raises(CannotConnect):
         await client.async_fetch_account()
 
 
-async def test_unexpected_page(mock_http: aioresponses, client: VoebbClient) -> None:
+async def test_unexpected_page(mock_http: FakeSession, client: VoebbClient) -> None:
     """Test a changed website is reported instead of crashing."""
     mock_http.get(START, body="<html><body>Wartungsarbeiten</body></html>")
 
@@ -257,7 +334,7 @@ async def test_unexpected_page(mock_http: aioresponses, client: VoebbClient) -> 
         await client.async_fetch_account()
 
 
-async def test_account_counts(mock_http: aioresponses, client: VoebbClient) -> None:
+async def test_account_counts(mock_http: FakeSession, client: VoebbClient) -> None:
     """Test the counts of the account overview."""
     # Only "Keine …" was seen on the real page so far
     overview = (
