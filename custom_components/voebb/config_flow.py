@@ -9,7 +9,7 @@ from typing import Any
 import aiohttp
 from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
-import voluptuous as vol
+import probatio as vol
 
 from .api import CannotConnect, InvalidAuth, VoebbClient
 from .const import DOMAIN
